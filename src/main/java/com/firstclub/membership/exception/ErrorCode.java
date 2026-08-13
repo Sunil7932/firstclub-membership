@@ -1,0 +1,14 @@
+package com.firstclub.membership.exception;
+
+public enum ErrorCode {
+    USER_NOT_FOUND,
+    PLAN_NOT_FOUND,
+    TIER_NOT_FOUND,
+    MEMBERSHIP_NOT_FOUND,
+    INVALID_SUBSCRIPTION,
+    INVALID_TIER_TRANSITION,
+    INVALID_CANCELLATION,
+    INVALID_CONFIGURATION,
+    CONFLICT,
+    VALIDATION_ERROR
+}
