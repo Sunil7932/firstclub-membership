@@ -1,0 +1,14 @@
+# Use this when PostgreSQL is installed and database `firstclub` exists:
+#   .\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=postgres"
+# In IntelliJ: Run configuration → Active profiles = postgres
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/firstclub}
+    username: ${DB_USER:postgres}
+    password: ${DB_PASSWORD:postgres}
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true

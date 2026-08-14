@@ -1,5 +1,5 @@
-# H2 profile so the assignment can be demoed without installing PostgreSQL.
-# Production/default profile still uses PostgreSQL + Flyway.
+# Demo profile: in-memory H2. This is the default so Run/Debug in the IDE works
+# without installing PostgreSQL. Use profile `postgres` when a real DB is available.
 spring:
   datasource:
     url: jdbc:h2:mem:firstclub;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH
