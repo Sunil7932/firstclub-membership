@@ -1,199 +1,300 @@
 # FirstClub Membership Program
 
-Spring Boot backend for FirstClub subscription memberships: configurable plans, tiers, benefits, and an extensible tier-eligibility rule set.
+A small Java backend for **FirstClub** memberships.
 
-The PDF is the functional source of truth. This README describes the implementation, not extra product behavior.
+Think of it like a club card for shopping:
 
-## Assumptions (not PDF requirements)
+- You pick **how long** you pay for (Monthly, Quarterly, or Yearly).
+- You sit on a **tier** (Silver, Gold, or Platinum).
+- Each tier unlocks different **benefits**.
+- Your tier can move up or down based on orders, spend, or which customer group you belong to.
 
-1. **One active subscription per user.** Cancelled and expired rows are kept for history. A user may subscribe again after cancel/expiry.
-2. **No automatic renewal.** Expiry is `startedAt + plan.durationMonths`. Status becomes `EXPIRED` on the next read/write after `expiresAt`. `GET .../current` returns the latest membership even after cancel or expiry so status and expiry stay visible.
-3. **Subscribe does not check eligibility rules.** The PDF lets the user select plan + tier. Rules apply on `evaluate-tier`.
-4. **Manual upgrade/downgrade** compare configured tier `rank` only.
-5. **If no eligibility rule matches**, evaluate keeps the current tier. If several match, the highest-rank qualifying tier wins (OR within a tier).
-6. **Order count / monthly value** are a snapshot (`user_order_metrics`), not an order-management system. `PUT /api/v1/users/{userId}/order-metrics` exists only so those PDF criteria can be exercised.
-7. **Users are seeded**, not registered via API.
-8. **H2 `local` profile** is for running without PostgreSQL. Default configuration is PostgreSQL + Flyway.
-9. **Seed prices/currency** (`INR`, 299 / 799 / 2499) are example catalog values stored in the database so they can be changed without code changes.
+There is **no website** in this project. It is APIs only. You run the server, then call URLs.
 
-## Architecture
-
-```
-controller  →  service (transactions)  →  repository / JPA
-                      ↓
-              TierEvaluationEngine
-                      ↓
-   OrderCountRuleEvaluator | MonthlyOrderValueRuleEvaluator | CohortRuleEvaluator
+```mermaid
+flowchart LR
+    A[You / Recruiter] --> B[REST APIs]
+    B --> C[Membership Service]
+    C --> D[(Database)]
+    C --> E[Tier rules]
+    E --> F[Order count]
+    E --> G[Monthly spend]
+    E --> H[Customer cohort]
 ```
 
-Adding a rule type: implement `TierEligibilityEvaluator`, persist a `tier_eligibility_rule` row. `MembershipService` does not contain `if (orderCount > …)` trees.
+---
 
-Plan and tier are independent: a subscription points at **one plan** (purchase / duration / price) and **one tier** (benefits / rank).
+## What you can do
 
-## Domain
-
-| Entity | Role |
+| Action | In simple words |
 | --- | --- |
-| `AppUser` | Identity + optional `cohortCode` |
-| `MembershipPlan` | Code, name, duration months, price |
-| `MembershipTier` | Code, name, unique `rank` |
-| `MembershipBenefit` | Configurable perk |
-| `tier_benefit` | Many-to-many tier ↔ benefit |
-| `MembershipSubscription` | Plan, tier, status, start, expiry, `@Version` |
-| `TierEligibilityRule` | Persisted thresholds targeting a tier |
-| `UserOrderMetrics` | Order-count and monthly-value snapshot |
+| See plans and tiers | Look at prices and benefits before joining |
+| Subscribe | Buy a plan and pick a starting tier |
+| Upgrade / downgrade | Move to a better or lower tier |
+| Cancel | Stop the membership |
+| Current membership | See if it is active, when it ends, and which benefits you have |
+| Evaluate tier | Recalculate tier from order count, monthly spend, or cohort |
 
-## Database
+Plans and tiers are **separate on purpose**:
 
-PostgreSQL schema: `src/main/resources/db/migration/V1__init_schema.sql`.
+- **Plan** = how long you paid for, and how much it costs.
+- **Tier** = your club level and perks.
 
-- Unique plan `code`, unique tier `code` and `rank`
-- Partial unique index: one `ACTIVE` subscription per user
-- Optimistic lock column `membership_subscription.version`
-- Foreign keys for plan, tier, user, benefits, rules, metrics
-
-## API contract
-
-| Method | URL | Purpose | Success |
-| --- | --- | --- | --- |
-| GET | `/api/v1/catalog` | Plans + tiers + benefits | 200 |
-| GET | `/api/v1/catalog/plans` | Plans only | 200 |
-| GET | `/api/v1/catalog/tiers` | Tiers + benefits | 200 |
-| POST | `/api/v1/users/{userId}/memberships/subscribe` | `{planCode, tierCode}` | 201 |
-| POST | `/api/v1/users/{userId}/memberships/upgrade` | `{tierCode}` higher rank | 200 |
-| POST | `/api/v1/users/{userId}/memberships/downgrade` | `{tierCode}` lower rank | 200 |
-| POST | `/api/v1/users/{userId}/memberships/cancel` | Cancel active membership | 200 |
-| GET | `/api/v1/users/{userId}/memberships/current` | Latest membership, including CANCELLED/EXPIRED and `expiresAt` | 200 |
-| POST | `/api/v1/users/{userId}/memberships/evaluate-tier` | Apply eligibility rules | 200 |
-| PUT | `/api/v1/users/{userId}/order-metrics` | Snapshot for criteria A/B | 200 |
-
-Error body:
-
-```json
-{
-  "timestamp": "2026-08-13T15:50:00Z",
-  "status": 400,
-  "error": "Bad Request",
-  "code": "INVALID_TIER_TRANSITION",
-  "message": "...",
-  "path": "/api/v1/users/1/memberships/upgrade"
-}
+```mermaid
+flowchart TB
+    User[User] --> Sub[Membership]
+    Sub --> Plan[Plan<br/>Monthly / Quarterly / Yearly]
+    Sub --> Tier[Tier<br/>Silver / Gold / Platinum]
+    Tier --> Benefits[Benefits<br/>discount, free delivery, early access...]
 ```
 
-| Case | Status | Code |
-| --- | --- | --- |
-| Unknown user/plan/tier | 404 | `USER_NOT_FOUND` / `PLAN_NOT_FOUND` / `TIER_NOT_FOUND` |
-| Duplicate subscribe / inactive membership | 409 | `INVALID_SUBSCRIPTION` |
-| Upgrade/downgrade rank invalid | 400 | `INVALID_TIER_TRANSITION` |
-| Cancel with no active membership | 409 | `INVALID_CANCELLATION` |
-| Concurrent state change | 409 | `CONFLICT` |
-| Bean validation | 400 | `VALIDATION_ERROR` |
+---
 
-Seeded users: `1` alice@firstclub.test, `2` bob@firstclub.test (`PREMIUM` cohort), `3` cara@firstclub.test.
+## How tiers move
 
-## Concurrency
+When someone joins, they choose a tier themselves. Later, `evaluate-tier` looks at rules stored in the database (not hardcoded if-else in the main service).
 
-Race: two requests change the same active subscription (upgrade vs downgrade, double subscribe, subscribe vs cancel).
+A person qualifies for a tier if **any** rule for that tier matches. If more than one tier matches, they get the **highest** one.
 
-Prevention:
+```mermaid
+flowchart TD
+    Start[Evaluate tier] --> R1{10+ orders?}
+    Start --> R2{Monthly spend high enough?}
+    Start --> R3{In PREMIUM cohort?}
+    R1 -->|yes| Gold[Can be Gold]
+    R2 -->|yes| Gold
+    R1 -->|25+ orders| Plat[Can be Platinum]
+    R2 -->|higher spend| Plat
+    R3 -->|yes| Plat
+    Gold --> Pick[Pick the highest matching tier]
+    Plat --> Pick
+    Pick --> Done[Update membership]
+```
 
-1. Pessimistic lock on the user row for subscribe / upgrade / downgrade / cancel / evaluate so concurrent writes for the same user are serialized.
-2. `@Version` on `MembershipSubscription` — overlapping writes still fail with HTTP 409.
-3. PostgreSQL partial unique index on active `user_id` — a second ACTIVE row cannot be inserted.
-4. Transactions around subscribe / upgrade / downgrade / cancel / evaluate.
+Sample seed data (you can change this in the database, not in Java):
 
-Distributed locks are not used.
+| Tier | Example way to reach it |
+| --- | --- |
+| Silver | Starting level |
+| Gold | 10 or more orders, **or** ₹5,000 spend this month |
+| Platinum | 25 or more orders, **or** ₹15,000 this month, **or** cohort `PREMIUM` |
 
-## Setup
+---
 
-Requires JDK 17+. Maven Wrapper is included (`mvnw` / `mvnw.cmd`).
+## Run it on your machine
 
-### Demo without PostgreSQL (H2)
+You need **Java 17 or newer**. Maven is already in the repo (`mvnw` / `mvnw.cmd`).
 
-```bash
-cd firstclub-membership
+You do **not** need PostgreSQL to try it. It starts with an in-memory database.
+
+### Windows (PowerShell)
+
+```powershell
+cd path\to\firstclub-membership
 .\mvnw.cmd test
-.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=local"
+.\mvnw.cmd spring-boot:run
 ```
 
-### PostgreSQL
+Wait until you see:
+
+`Started MembershipApplication`  
+and `Tomcat started on port 8080`
+
+If Java is not on PATH:
+
+```powershell
+$env:JAVA_HOME = "C:\Users\Lenovo\.jdks\openjdk-26.0.2"
+.\mvnw.cmd spring-boot:run
+```
+
+### IntelliJ
+
+Open the project, run `MembershipApplication`. It should start on port **8080**.
+
+### Optional: real PostgreSQL
 
 ```sql
 CREATE DATABASE firstclub;
 ```
 
-Default connection: `jdbc:postgresql://localhost:5432/firstclub`, user/password `postgres` / `postgres`. Override with `DB_URL`, `DB_USER`, `DB_PASSWORD`.
+Then start with profile `postgres` (default user/password: `postgres` / `postgres`):
 
-```bash
-.\mvnw.cmd spring-boot:run
+```powershell
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=postgres"
 ```
 
-Flyway applies `V1__init_schema.sql`. Catalog seed runs when the plan table is empty.
+---
 
-## API demo
+## Demo users (already in the database)
 
-```bash
-# 1. Plans + tiers
-curl -s http://localhost:8080/api/v1/catalog
+| ID | Who | Notes |
+| --- | --- | --- |
+| 1 | Alice | Regular member |
+| 2 | Bob | Cohort `PREMIUM` (rules can jump him to Platinum) |
+| 3 | Cara | Regular member |
 
-# 2. Subscribe
-curl -s -X POST http://localhost:8080/api/v1/users/1/memberships/subscribe \
-  -H "Content-Type: application/json" \
-  -d "{\"planCode\":\"MONTHLY\",\"tierCode\":\"SILVER\"}"
+There is no signup API. These three users are created when the app starts.
 
-# 3. Current membership
-curl -s http://localhost:8080/api/v1/users/1/memberships/current
+---
 
-# 4. Order snapshot + evaluate tier (Gold via order count >= 10)
-curl -s -X PUT http://localhost:8080/api/v1/users/1/order-metrics \
-  -H "Content-Type: application/json" \
-  -d "{\"lifetimeOrderCount\":12,\"monthlyOrderValue\":0}"
-curl -s -X POST http://localhost:8080/api/v1/users/1/memberships/evaluate-tier
+## Try the APIs (PowerShell)
 
-# 5. Upgrade
-curl -s -X POST http://localhost:8080/api/v1/users/1/memberships/upgrade \
-  -H "Content-Type: application/json" \
-  -d "{\"tierCode\":\"PLATINUM\"}"
+Use **PowerShell**, not Command Prompt. Paste **one full line** at a time. Do not paste the `C:\...>` prompt.
 
-# 6. Downgrade
-curl -s -X POST http://localhost:8080/api/v1/users/1/memberships/downgrade \
-  -H "Content-Type: application/json" \
-  -d "{\"tierCode\":\"GOLD\"}"
+Keep the server running in the other window.
 
-# 7. Cancel
-curl -s -X POST http://localhost:8080/api/v1/users/1/memberships/cancel
-
-# 8. Verify
-curl -s http://localhost:8080/api/v1/users/1/memberships/current
-```
-
-Bob (`userId=2`) is in cohort `PREMIUM`. After subscribe, `evaluate-tier` moves him to Platinum via the cohort rule.
-
-PowerShell:
+**1. See plans and tiers**
 
 ```powershell
 Invoke-RestMethod http://localhost:8080/api/v1/catalog
-Invoke-RestMethod -Method Post http://localhost:8080/api/v1/users/1/memberships/subscribe `
-  -ContentType application/json -Body '{"planCode":"MONTHLY","tierCode":"SILVER"}'
 ```
+
+**2. Subscribe Cara (user 3) to Monthly Silver**
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:8080/api/v1/users/3/memberships/subscribe -ContentType "application/json" -Body '{"planCode":"MONTHLY","tierCode":"SILVER"}'
+```
+
+You should see `status: ACTIVE` and an `expiresAt` about one month later.
+
+**3. Check current membership**
+
+```powershell
+Invoke-RestMethod http://localhost:8080/api/v1/users/3/memberships/current
+```
+
+**4. Pretend she placed 12 orders, then recalculate tier (should become Gold)**
+
+```powershell
+Invoke-RestMethod -Method Put http://localhost:8080/api/v1/users/3/order-metrics -ContentType "application/json" -Body '{"lifetimeOrderCount":12,"monthlyOrderValue":0}'
+```
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:8080/api/v1/users/3/memberships/evaluate-tier
+```
+
+**5. Upgrade to Platinum, then drop back to Gold**
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:8080/api/v1/users/3/memberships/upgrade -ContentType "application/json" -Body '{"tierCode":"PLATINUM"}'
+```
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:8080/api/v1/users/3/memberships/downgrade -ContentType "application/json" -Body '{"tierCode":"GOLD"}'
+```
+
+**6. Cancel, then confirm it still shows as cancelled**
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:8080/api/v1/users/3/memberships/cancel
+```
+
+```powershell
+Invoke-RestMethod http://localhost:8080/api/v1/users/3/memberships/current
+```
+
+Bob (user 2) is in the PREMIUM group. Subscribe him, then evaluate — he should land on Platinum without extra orders.
+
+```mermaid
+sequenceDiagram
+    participant You
+    participant API
+    participant DB
+    You->>API: GET /catalog
+    API-->>You: Plans and tiers
+    You->>API: POST /subscribe plan + tier
+    API->>DB: Save ACTIVE membership
+    API-->>You: Membership + expiry
+    You->>API: PUT order metrics
+    You->>API: POST /evaluate-tier
+    API->>API: Run order / spend / cohort rules
+    API->>DB: Update tier if needed
+    You->>API: POST upgrade or downgrade
+    You->>API: POST cancel
+    API-->>You: Status CANCELLED
+```
+
+---
+
+## API list
+
+Base URL: `http://localhost:8080`
+
+| Method | URL | What it does |
+| --- | --- | --- |
+| GET | `/api/v1/catalog` | Plans + tiers + benefits |
+| GET | `/api/v1/catalog/plans` | Plans only |
+| GET | `/api/v1/catalog/tiers` | Tiers + benefits |
+| POST | `/api/v1/users/{id}/memberships/subscribe` | Join (`planCode`, `tierCode`) |
+| POST | `/api/v1/users/{id}/memberships/upgrade` | Move to a higher tier |
+| POST | `/api/v1/users/{id}/memberships/downgrade` | Move to a lower tier |
+| POST | `/api/v1/users/{id}/memberships/cancel` | Cancel |
+| GET | `/api/v1/users/{id}/memberships/current` | Latest membership and expiry |
+| POST | `/api/v1/users/{id}/memberships/evaluate-tier` | Apply tier rules |
+| PUT | `/api/v1/users/{id}/order-metrics` | Save order count / monthly spend (not a full order system) |
+
+If something is wrong, the API returns a simple JSON error, for example `PLAN_NOT_FOUND` or `INVALID_TIER_TRANSITION`. It does not dump stack traces.
+
+---
+
+## How the code is split
+
+```mermaid
+flowchart TB
+    subgraph http [HTTP]
+        Ctrl[Controllers]
+    end
+    subgraph app [Business]
+        Svc[MembershipService]
+        Eng[TierEvaluationEngine]
+        Rules[OrderCount / MonthlySpend / Cohort]
+    end
+    subgraph data [Data]
+        Repo[Repositories]
+        DB[(H2 or PostgreSQL)]
+    end
+    Ctrl --> Svc
+    Svc --> Eng
+    Eng --> Rules
+    Svc --> Repo
+    Repo --> DB
+```
+
+| Folder | Job |
+| --- | --- |
+| `controller` | HTTP endpoints |
+| `service` | Subscribe, upgrade, cancel, expiry |
+| `rule` | Plug-in tier rules (add a new rule without rewriting the core) |
+| `entity` | Database tables |
+| `repository` | Queries |
+| `dto` | Request / response JSON |
+| `exception` | One place for error responses |
+| `config` | Clock + sample catalog data |
+
+---
+
+## Design notes (for reviewers)
+
+- **One active membership per user.** After cancel or expiry, they can subscribe again. History is kept.
+- **No auto-renewal.** End date is start date plus the plan’s months.
+- **Subscribe does not run eligibility rules.** The user picks plan + tier. Rules run on evaluate.
+- **Manual upgrade/downgrade** only checks tier rank (Gold is above Silver, and so on).
+- **Order metrics** are a small snapshot so we can test the PDF rules. This is not an order-management product.
+- **Prices and thresholds live in the database**, so you can add a new plan or change Gold’s order count without rewriting membership logic.
+- **Concurrency:** we lock the user row during writes, use `@Version` on the subscription, and (on PostgreSQL) a unique index so two ACTIVE memberships cannot be created for the same person.
+
+---
 
 ## Tests
 
-```bash
+```powershell
 .\mvnw.cmd test
 ```
 
-Covers catalog/pricing, subscribe (valid/invalid), current membership and expiry, order-count / monthly-value / cohort rules, upgrade/downgrade, cancel, benefits, and concurrent tier changes.
+These cover plans and prices, subscribe (good and bad cases), current membership, expiry, all three tier rules, upgrade/downgrade, cancel, benefits, and concurrent updates.
 
-## Project structure
+---
 
-```
-controller/   REST endpoints required by the assignment
-service/      Membership, catalog, metrics, mapping
-repository/   Spring Data JPA
-entity/       Persistence model
-dto/          Request/response records
-rule/         Extensible tier eligibility
-exception/    Centralized API errors
-config/       Clock + catalog seed
-```
+## Tech
+
+Java 17, Spring Boot, Spring Web, Spring Data JPA, Hibernate, Maven. PostgreSQL + Flyway for a real database. H2 for local demo and tests.
